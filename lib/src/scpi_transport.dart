@@ -24,6 +24,36 @@ abstract class ScpiTransport {
   Future<void> close();
 }
 
+/// Reconnect tuning for [TcpScpiTransport]. Dropped sockets reconnect
+/// with exponential back-off rather than tight-loop reconnect attempts
+/// on every send. The defaults align with typical bench-instrument
+/// warm-up windows (~30 s).
+class ScpiReconnectPolicy {
+  /// First retry waits this long after the failure.
+  final Duration initialDelay;
+
+  /// Each subsequent retry doubles the previous delay, capped at
+  /// [maxDelay].
+  final Duration maxDelay;
+
+  /// Maximum reconnect attempts per `_ensureConnected` call. After
+  /// exhaustion the failure surfaces to the caller.
+  final int maxAttempts;
+
+  const ScpiReconnectPolicy({
+    this.initialDelay = const Duration(milliseconds: 500),
+    this.maxDelay = const Duration(seconds: 8),
+    this.maxAttempts = 5,
+  });
+
+  /// No retry — fail on the first connection error.
+  static const noRetry = ScpiReconnectPolicy(
+    initialDelay: Duration.zero,
+    maxDelay: Duration.zero,
+    maxAttempts: 1,
+  );
+}
+
 /// Production transport using dart:io TCP socket.
 class TcpScpiTransport implements ScpiTransport {
   final String host;
@@ -31,6 +61,7 @@ class TcpScpiTransport implements ScpiTransport {
   final String terminator;
   final Duration readTimeout;
   final Duration connectTimeout;
+  final ScpiReconnectPolicy reconnect;
 
   Socket? _socket;
   final List<int> _buffer = [];
@@ -42,27 +73,59 @@ class TcpScpiTransport implements ScpiTransport {
     this.terminator = '\n',
     this.readTimeout = const Duration(seconds: 3),
     this.connectTimeout = const Duration(seconds: 3),
+    this.reconnect = const ScpiReconnectPolicy(),
   });
 
   Future<void> _ensureConnected() async {
     if (_socket != null) return;
-    _socket = await Socket.connect(host, port, timeout: connectTimeout);
-    _socket!.listen(
-      _onData,
-      onError: (e) {
-        for (final w in _waiters) {
-          if (!w.isCompleted) w.completeError(e);
+
+    var attempt = 0;
+    var delay = reconnect.initialDelay;
+    Object? lastError;
+    StackTrace? lastStack;
+    while (attempt < reconnect.maxAttempts) {
+      try {
+        _socket = await Socket.connect(
+          host,
+          port,
+          timeout: connectTimeout,
+        );
+        _socket!.listen(
+          _onData,
+          onError: (e) {
+            for (final w in _waiters) {
+              if (!w.isCompleted) w.completeError(e);
+            }
+            _waiters.clear();
+          },
+          onDone: () {
+            // Mark the socket dead so the next call reconnects.
+            _socket = null;
+            for (final w in _waiters) {
+              if (!w.isCompleted) {
+                w.completeError(StateError('scpi socket closed'));
+              }
+            }
+            _waiters.clear();
+          },
+        );
+        return;
+      } catch (e, st) {
+        lastError = e;
+        lastStack = st;
+        attempt++;
+        if (attempt >= reconnect.maxAttempts) break;
+        if (delay > Duration.zero) {
+          await Future<void>.delayed(delay);
         }
-        _waiters.clear();
-      },
-      onDone: () {
-        for (final w in _waiters) {
-          if (!w.isCompleted) {
-            w.completeError(StateError('scpi socket closed'));
-          }
-        }
-        _waiters.clear();
-      },
+        // Exponential back-off, capped.
+        final next = delay * 2;
+        delay = next > reconnect.maxDelay ? reconnect.maxDelay : next;
+      }
+    }
+    Error.throwWithStackTrace(
+      lastError ?? StateError('SCPI connect failed'),
+      lastStack ?? StackTrace.current,
     );
   }
 

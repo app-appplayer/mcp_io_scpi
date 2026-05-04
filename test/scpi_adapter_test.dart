@@ -216,4 +216,135 @@ void main() {
       expect(await adapter.probe(null), isEmpty);
     });
   });
+
+  group('ScpiAdapter — capability dispatch (0.2.0)', () {
+    test('scope.identify returns parsed *IDN? info', () async {
+      final transport = _fakeTransport({
+        '*IDN?': 'Acme,ScopeX,SN001,v1.0',
+      });
+      final adapter = ScpiAdapter(deviceId: 'scope-1', transport: transport);
+      final r = await adapter.execute(const Command(
+        action: 'scope.identify', target: '',
+      ));
+      expect(r.status, CommandStatus.completed);
+      expect(r.result, {
+        'manufacturer': 'Acme',
+        'model': 'ScopeX',
+        'serial': 'SN001',
+        'firmware': 'v1.0',
+      });
+    });
+
+    test('scope.reset writes *RST', () async {
+      final transport = InMemoryScpiTransport((_) => null);
+      final adapter = ScpiAdapter(deviceId: 'scope-1', transport: transport);
+      final r = await adapter.execute(const Command(
+        action: 'scope.reset', target: '',
+      ));
+      expect(r.status, CommandStatus.completed);
+      expect(transport.sentCommands, ['*RST']);
+    });
+
+    test('scope.clear writes *CLS', () async {
+      final transport = InMemoryScpiTransport((_) => null);
+      final adapter = ScpiAdapter(deviceId: 'scope-1', transport: transport);
+      final r = await adapter.execute(const Command(
+        action: 'scope.clear', target: '',
+      ));
+      expect(r.status, CommandStatus.completed);
+      expect(transport.sentCommands, ['*CLS']);
+    });
+
+    test('scope.measure routes to query path', () async {
+      final transport = _fakeTransport({':MEAS:VOLT:DC?': '1.234'});
+      final adapter = ScpiAdapter(deviceId: 'scope-1', transport: transport);
+      final r = await adapter.execute(const Command(
+        action: 'scope.measure',
+        target: '',
+        args: {'command': ':MEAS:VOLT:DC?'},
+      ));
+      expect(r.status, CommandStatus.completed);
+      expect(r.result?['response'], 1.234);
+    });
+
+    test('scope.acquire writes acquire command + waitOpc queries *OPC?',
+        () async {
+      final transport = _fakeTransport({'*OPC?': '1'});
+      final adapter = ScpiAdapter(deviceId: 'scope-1', transport: transport);
+      final r = await adapter.execute(const Command(
+        action: 'scope.acquire', target: '',
+        args: {'command': ':SINGle', 'waitOpc': true},
+      ));
+      expect(r.status, CommandStatus.completed);
+      expect(transport.sentCommands, [':SINGle', '*OPC?']);
+      expect(r.result?['opc'], isTrue);
+    });
+
+    test('scope.acquire rejects a query command', () async {
+      final transport = InMemoryScpiTransport((_) => null);
+      final adapter = ScpiAdapter(deviceId: 'scope-1', transport: transport);
+      final r = await adapter.execute(const Command(
+        action: 'scope.acquire', target: '',
+        args: {'command': ':MEAS?'},
+      ));
+      expect(r.status, CommandStatus.rejected);
+      expect(r.error?.code, 'exec.invalid_args');
+    });
+
+    test('scope.set_trigger / scope.set_channel route to write path',
+        () async {
+      final transport = InMemoryScpiTransport((_) => null);
+      final adapter = ScpiAdapter(deviceId: 'scope-1', transport: transport);
+      final t = await adapter.execute(const Command(
+        action: 'scope.set_trigger', target: '',
+        args: {'command': ':TRIG:LEV 1.0'},
+      ));
+      final c = await adapter.execute(const Command(
+        action: 'scope.set_channel', target: '',
+        args: {'command': ':CHAN1:SCAL 0.1'},
+      ));
+      expect(t.status, CommandStatus.completed);
+      expect(c.status, CommandStatus.completed);
+      expect(transport.sentCommands, [':TRIG:LEV 1.0', ':CHAN1:SCAL 0.1']);
+    });
+
+    test('scope.read_waveform parses a definite-length binary block',
+        () async {
+      // IEEE 488.2: "#14ABCD" = digit count 1, length 4, 4 ASCII payload bytes.
+      final transport = _fakeTransport({':WAV:DATA?': '#14ABCD'});
+      final adapter = ScpiAdapter(deviceId: 'scope-1', transport: transport);
+      final r = await adapter.execute(const Command(
+        action: 'scope.read_waveform', target: '',
+      ));
+      expect(r.status, CommandStatus.completed);
+      expect(r.result?['length'], 4);
+      expect(r.result?['data'], 'ABCD'.codeUnits);
+    });
+
+    test('scope.run_recipe sequences write+query steps', () async {
+      final transport = _fakeTransport({':MEAS:VPP?': '0.5'});
+      final adapter = ScpiAdapter(deviceId: 'scope-1', transport: transport);
+      final r = await adapter.execute(const Command(
+        action: 'scope.run_recipe', target: '',
+        args: {'commands': [':SINGle', ':MEAS:VPP?']},
+      ));
+      expect(r.status, CommandStatus.completed);
+      expect(r.result?['count'], 2);
+      final steps = (r.result!['steps'] as List).cast<Map>();
+      expect(steps[0]['type'], 'write');
+      expect(steps[0]['command'], ':SINGle');
+      expect(steps[1]['type'], 'query');
+      expect(steps[1]['response'], 0.5);
+    });
+
+    test('scope.run_recipe rejects when commands missing', () async {
+      final transport = InMemoryScpiTransport((_) => null);
+      final adapter = ScpiAdapter(deviceId: 'scope-1', transport: transport);
+      final r = await adapter.execute(const Command(
+        action: 'scope.run_recipe', target: '',
+      ));
+      expect(r.status, CommandStatus.rejected);
+      expect(r.error?.code, 'exec.invalid_args');
+    });
+  });
 }
